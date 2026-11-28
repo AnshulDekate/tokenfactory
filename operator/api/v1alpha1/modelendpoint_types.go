@@ -17,42 +17,109 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// ModelEndpointSpec defines the desired state of ModelEndpoint
+// ModelEndpointSpec is what the platform admin asks for: which model to serve,
+// how to run it, and what it costs. The routing key clients use is metadata.name.
 type ModelEndpointSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// model is the backend model ID passed to the server (e.g. "meta-llama/Llama-3.1-8B").
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Model string `json:"model"`
 
-	// foo is an example field of ModelEndpoint. Edit modelendpoint_types.go to remove/update
+	// image is the container image that serves the model.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Image string `json:"image"`
+
+	// port the server listens on inside the container.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:default=8000
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	Port int32 `json:"port,omitempty"`
+
+	// replicas is the number of model pods. A pointer so that 0 (scaled down)
+	// is different from "not set" (defaulted to 1).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10
+	// +kubebuilder:default=1
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	// healthPath is the HTTP path used for the readiness probe.
+	// +kubebuilder:validation:Pattern=`^/`
+	// +kubebuilder:default="/health"
+	// +optional
+	HealthPath string `json:"healthPath,omitempty"`
+
+	// resources are the CPU/memory requests and limits of the model container.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// env holds extra environment variables for the model container.
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// pricing is read by the gateway for metering; the operator does not use it.
+	// +required
+	Pricing Pricing `json:"pricing"`
 }
 
-// ModelEndpointStatus defines the observed state of ModelEndpoint.
+// Pricing is in integer micro-USD per 1K tokens (no floats for money).
+type Pricing struct {
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	InputMicrosPer1K int64 `json:"inputMicrosPer1K"`
+
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	OutputMicrosPer1K int64 `json:"outputMicrosPer1K"`
+}
+
+// Phase is a one-word summary of the endpoint for humans.
+// +kubebuilder:validation:Enum=Pending;Ready;Degraded
+type Phase string
+
+const (
+	PhasePending  Phase = "Pending"  // no pods ready yet
+	PhaseReady    Phase = "Ready"    // all wanted pods ready
+	PhaseDegraded Phase = "Degraded" // some but not all ready, or rollout stuck
+)
+
+// Condition types used in status.conditions.
+const (
+	ConditionAvailable   = "Available"
+	ConditionProgressing = "Progressing"
+	ConditionDegraded    = "Degraded"
+)
+
+// ModelEndpointStatus is what the operator observed. Only the operator writes it.
 type ModelEndpointStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// observedGeneration is the metadata.generation this status was computed for.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// phase is Pending, Ready or Degraded.
+	// +optional
+	Phase Phase `json:"phase,omitempty"`
 
-	// conditions represent the current state of the ModelEndpoint resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// replicas is the number of pods that exist.
+	// +optional
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// readyReplicas is the number of pods passing the readiness probe.
+	// +optional
+	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+	// endpoint is the in-cluster URL the gateway sends requests to.
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
+
+	// conditions: Available, Progressing, Degraded.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -61,6 +128,13 @@ type ModelEndpointStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=me
+// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.spec.model`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Ready",type=integer,JSONPath=`.status.readyReplicas`
+// +kubebuilder:printcolumn:name="Desired",type=integer,JSONPath=`.spec.replicas`
+// +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`,priority=1
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // ModelEndpoint is the Schema for the modelendpoints API
 type ModelEndpoint struct {
