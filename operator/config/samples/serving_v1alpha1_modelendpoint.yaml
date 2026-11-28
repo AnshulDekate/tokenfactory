@@ -1,9 +1,21 @@
+# A model served by the platform. Clients call it with  "model": "tiny-llama".
+# Apply with:  kubectl apply -k config/samples/
 apiVersion: serving.tokenfactory.dev/v1alpha1
 kind: ModelEndpoint
 metadata:
-  labels:
-    app.kubernetes.io/name: tokenfactory
-    app.kubernetes.io/managed-by: kustomize
-  name: modelendpoint-sample
+  name: tiny-llama              # routing key: unique within the namespace
+  namespace: tokenfactory
 spec:
-  # TODO(user): Add fields here
+  model: TinyLlama/TinyLlama-1.1B-Chat-v1.0   # backend model ID (passed as MODEL_ID)
+  # Placeholder until the mock model server exists; then switch to:
+  #   image: mocklm:dev   port: 8000   healthPath: /health  (the defaults)
+  image: nginx:alpine
+  port: 80
+  healthPath: /
+  replicas: 1                   # 0-10
+  resources:                    # keep small: the laptop has 8 GB RAM
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {memory: 64Mi}
+  pricing:                      # integer micro-USD per 1K tokens
+    inputMicrosPer1K: 100       # $0.0001 per 1K input tokens
+    outputMicrosPer1K: 400      # $0.0004 per 1K output tokens
