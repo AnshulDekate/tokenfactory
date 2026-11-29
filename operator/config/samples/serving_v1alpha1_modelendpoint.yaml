@@ -7,11 +7,8 @@ metadata:
   namespace: tokenfactory
 spec:
   model: TinyLlama/TinyLlama-1.1B-Chat-v1.0   # backend model ID (passed as MODEL_ID)
-  # Placeholder until the mock model server exists; then switch to:
-  #   image: mocklm:dev   port: 8000   healthPath: /health  (the defaults)
-  image: nginx:alpine
-  port: 80
-  healthPath: /
+  image: mocklm:dev             # fake OpenAI server: docker build -t mocklm:dev mocklm/
+  # port: 8000 and healthPath: /health are the defaults
   replicas: 1                   # 0-10
   resources:                    # keep small: the laptop has 8 GB RAM
     requests: {cpu: 50m, memory: 32Mi}
