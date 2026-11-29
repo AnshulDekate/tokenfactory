@@ -1,0 +1,25 @@
+# A real LLM: Qwen2.5-0.5B-Instruct on llama.cpp (CPU). Clients call it with
+# "model": "qwen". Build the image first: see llm/Dockerfile.
+apiVersion: serving.tokenfactory.dev/v1alpha1
+kind: ModelEndpoint
+metadata:
+  name: qwen
+  namespace: tokenfactory
+spec:
+  model: Qwen/Qwen2.5-0.5B-Instruct
+  image: qwen-llm:dev
+  port: 8000
+  healthPath: /health           # llama-server answers 503 until the weights are loaded
+  replicas: 1
+  env:                          # llama-server reads its flags from LLAMA_ARG_* env vars
+    - {name: LLAMA_ARG_PORT, value: "8000"}                         # = spec.port
+    - {name: LLAMA_ARG_ALIAS, value: Qwen/Qwen2.5-0.5B-Instruct}    # = spec.model, the ID it answers to
+    - {name: LLAMA_ARG_CTX_SIZE, value: "4096"}                     # shared by the parallel slots
+    - {name: LLAMA_ARG_N_PARALLEL, value: "4"}                      # requests decoded together
+    - {name: LLAMA_ARG_THREADS, value: "4"}
+  resources:
+    requests: {cpu: "1", memory: 512Mi}
+    limits: {memory: 1Gi}       # ~355 MiB in use after loading
+  pricing:
+    inputMicrosPer1K: 200
+    outputMicrosPer1K: 800
