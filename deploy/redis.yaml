@@ -1,0 +1,39 @@
+# Redis for API keys and quotas. Demo setup: one pod, in-memory only (no disk),
+# so data is lost if the pod restarts -> re-run deploy/seed-tenants.sh.
+# In production tenants would live in Postgres, with Redis only as a fast copy.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: tokenfactory
+  labels: {app.kubernetes.io/name: redis}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: redis}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: redis}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "64mb"]
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 96Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: tokenfactory
+spec:
+  selector: {app.kubernetes.io/name: redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}

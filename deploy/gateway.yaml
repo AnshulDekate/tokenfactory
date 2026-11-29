@@ -1,0 +1,84 @@
+# The gateway: the only thing exposed outside the cluster (NodePort 30080,
+# which OrbStack maps to localhost:30080). Models stay ClusterIP-only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  namespace: tokenfactory
+---
+# Least privilege: read-only on ModelEndpoints, in this namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-modelendpoint-reader
+  namespace: tokenfactory
+rules:
+  - apiGroups: ["serving.tokenfactory.dev"]
+    resources: ["modelendpoints"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-modelendpoint-reader
+  namespace: tokenfactory
+subjects:
+  - kind: ServiceAccount
+    name: gateway
+    namespace: tokenfactory
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-modelendpoint-reader
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: tokenfactory
+  labels: {app.kubernetes.io/name: gateway}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: gateway}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: gateway}
+    spec:
+      serviceAccountName: gateway
+      terminationGracePeriodSeconds: 30 # let open streams finish on shutdown
+      containers:
+        - name: gateway
+          image: gateway:dev
+          imagePullPolicy: IfNotPresent # built locally, used directly by OrbStack
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: REDIS_ADDR, value: "redis:6379"}
+            - {name: WATCH_NAMESPACE, value: tokenfactory}
+            - {name: DEFAULT_MAX_TOKENS, value: "512"}
+            - {name: MAX_TOKENS_LIMIT, value: "4096"}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: tokenfactory
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: gateway}
+  ports:
+    - {name: http, port: 80, targetPort: http, nodePort: 30080}
