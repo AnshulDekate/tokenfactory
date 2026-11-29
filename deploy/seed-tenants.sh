@@ -21,3 +21,4 @@ add_tenant() { # id api-key tokens-per-minute burst
 # Demo keys: fine to keep in the repo, never use real keys like this.
 add_tenant acme   tf-demo-acme   10000 20000   # generous
 add_tenant globex tf-demo-globex 600   1000    # small, to show 429s
+add_tenant loadtest tf-demo-load 10000000 1000000 # effectively unlimited, for load tests

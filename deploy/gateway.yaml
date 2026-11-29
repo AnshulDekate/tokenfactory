@@ -58,6 +58,7 @@ spec:
             - {name: WATCH_NAMESPACE, value: tokenfactory}
             - {name: DEFAULT_MAX_TOKENS, value: "512"}
             - {name: MAX_TOKENS_LIMIT, value: "4096"}
+            - {name: KAFKA_BROKERS, value: "kafka.tokenfactory.svc.cluster.local:9092"}
           readinessProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 5

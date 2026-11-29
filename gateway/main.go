@@ -8,6 +8,8 @@
 //	STATIC_ROUTES        "name|url|modelID,..." fixed routes instead of watching (for tests)
 //	DEFAULT_MAX_TOKENS   max_tokens when the client sends none (default 512)
 //	MAX_TOKENS_LIMIT     hard cap on max_tokens (default 4096)
+//	KAFKA_BROKERS        "host:port,..." to send usage events to Kafka (unset: log only)
+//	KAFKA_TOPIC          topic for usage events (default usage-events)
 package main
 
 import (
@@ -18,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,6 +29,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/auth"
+	"github.com/AnshulDekate/tokenfactory/gateway/internal/metering"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/proxy"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/quota"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/router"
@@ -53,12 +57,24 @@ func main() {
 		slog.Warn("Redis not reachable yet", "addr", rdb.Options().Addr, "err", err)
 	}
 
+	// Usage events: always logged; also sent to Kafka when KAFKA_BROKERS is set.
+	sink := proxy.MultiSink{proxy.LogSink{}}
+	var kafkaSink *metering.KafkaSink
+	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
+		kafkaSink, err = metering.NewKafkaSink(strings.Split(brokers, ","), env("KAFKA_TOPIC", "usage-events"))
+		if err != nil {
+			slog.Error("Could not set up Kafka", "err", err)
+			os.Exit(1)
+		}
+		sink = append(sink, kafkaSink)
+	}
+
 	h := &proxy.Handler{
 		Auth:             &auth.Authenticator{Redis: rdb},
 		Quota:            &quota.Limiter{Redis: rdb},
 		Router:           routes,
 		Client:           proxy.NewUpstreamClient(),
-		Sink:             proxy.LogSink{},
+		Sink:             sink,
 		DefaultMaxTokens: envInt("DEFAULT_MAX_TOKENS", 512),
 		MaxTokensLimit:   envInt("MAX_TOKENS_LIMIT", 4096),
 	}
@@ -70,18 +86,30 @@ func main() {
 
 	srv := &http.Server{Addr: ":" + env("PORT", "8080"), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
+	// Shutdown: stop accepting, wait for in-flight requests (their usage events
+	// are recorded as they finish), then send the events still buffered.
+	// Total stays under the pod's 30 s terminationGracePeriodSeconds.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if kafkaSink != nil {
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			kafkaSink.Close(flushCtx)
+		}
 	}()
 
-	slog.Info("Starting gateway", "addr", srv.Addr, "models", len(routes.List()))
+	slog.Info("Starting gateway", "addr", srv.Addr, "models", len(routes.List()), "kafka", kafkaSink != nil)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("Server failed", "err", err)
 		os.Exit(1)
 	}
+	// ListenAndServe returns as soon as Shutdown starts; wait for it to finish.
+	<-shutdownDone
 }
 
 // newRouter uses STATIC_ROUTES if set (handy for tests), otherwise watches

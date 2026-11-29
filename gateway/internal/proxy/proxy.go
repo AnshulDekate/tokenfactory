@@ -27,8 +27,8 @@ import (
 
 const maxBodyBytes = 1 << 20 // 1 MiB request limit
 
-// Usage is what one request consumed. In later steps it settles the quota and
-// becomes a metering event.
+// Usage is what one request consumed. It settles the quota and becomes a
+// metering event.
 type Usage struct {
 	RequestID        string
 	Tenant           string
@@ -38,12 +38,26 @@ type Usage struct {
 	CompletionTokens int
 	Complete         bool // false if the client disconnected mid-stream
 	Status           int
+	Start            time.Time
 	Duration         time.Duration
+	// Prices at the time of the request (micro-USD per 1K tokens), copied from
+	// the ModelEndpoint so a later price change never rewrites old bills.
+	InputMicrosPer1K  int64
+	OutputMicrosPer1K int64
 }
 
-// UsageSink receives one Usage per finished request. Logging for now;
-// Redpanda later.
+// UsageSink receives one Usage per finished request. Record must not block:
+// it runs at the end of every request.
 type UsageSink interface{ Record(Usage) }
+
+// MultiSink sends each Usage to several sinks, e.g. the log and Kafka.
+type MultiSink []UsageSink
+
+func (m MultiSink) Record(u Usage) {
+	for _, s := range m {
+		s.Record(u)
+	}
+}
 
 type LogSink struct{}
 
@@ -191,7 +205,8 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Prompt tokens only count once the model has actually taken the request
 	// (set below); if it never answers, actual usage is 0 and all is refunded.
-	usage := Usage{RequestID: reqID, Tenant: tenant, Model: route.Name, Reserved: reserved}
+	usage := Usage{RequestID: reqID, Tenant: tenant, Model: route.Name, Reserved: reserved, Start: start,
+		InputMicrosPer1K: route.InputMicrosPer1K, OutputMicrosPer1K: route.OutputMicrosPer1K}
 	defer func() {
 		// 7. Settle: give back what was reserved but not used. Always runs,
 		// even if the client disconnected or the model failed.

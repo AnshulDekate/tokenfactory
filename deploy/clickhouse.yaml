@@ -1,0 +1,102 @@
+# Single-node ClickHouse: stores usage events and answers billing queries.
+# It reads the Kafka topic by itself (see clickhouse-schema.sql), so nothing
+# writes to it directly. Cluster-internal only.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: clickhouse
+  namespace: tokenfactory
+type: Opaque
+stringData:
+  user: tokenfactory
+  password: tokenfactory-dev # demo only; in production this comes from a secret manager
+---
+# ClickHouse's defaults assume a big server. These shrink it to fit a laptop.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-config
+  namespace: tokenfactory
+data:
+  low-memory.xml: |
+    <clickhouse>
+      <!-- Use at most 80% of the pod's memory limit (ClickHouse reads the cgroup limit). -->
+      <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+      <!-- Caches default to GBs; MBs are plenty for our data. -->
+      <mark_cache_size>67108864</mark_cache_size>
+      <uncompressed_cache_size>16777216</uncompressed_cache_size>
+      <index_mark_cache_size>16777216</index_mark_cache_size>
+      <index_uncompressed_cache_size>16777216</index_uncompressed_cache_size>
+      <!-- Internal logs that write in the background all the time. Keep query_log. -->
+      <trace_log remove="1"/>
+      <text_log remove="1"/>
+      <metric_log remove="1"/>
+      <asynchronous_metric_log remove="1"/>
+      <query_thread_log remove="1"/>
+      <query_metric_log remove="1"/>
+      <processors_profile_log remove="1"/>
+      <part_log remove="1"/>
+      <latency_log remove="1"/>
+      <error_log remove="1"/>
+      <!-- Log to stdout so `kubectl logs` shows errors (files vanish when the container dies). -->
+      <logger><level>information</level><console>1</console></logger>
+    </clickhouse>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: tokenfactory
+spec:
+  selector: {app.kubernetes.io/name: clickhouse}
+  ports:
+    - {name: http, port: 8123, targetPort: http}
+    - {name: native, port: 9000, targetPort: native}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse
+  namespace: tokenfactory
+  labels: {app.kubernetes.io/name: clickhouse}
+spec:
+  serviceName: clickhouse
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: clickhouse}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: clickhouse}
+    spec:
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:25.8
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8123}
+            - {name: native, containerPort: 9000}
+          env:
+            # The image creates this user on first start (instead of a passwordless "default").
+            - name: CLICKHOUSE_USER
+              valueFrom: {secretKeyRef: {name: clickhouse, key: user}}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: {secretKeyRef: {name: clickhouse, key: password}}
+          readinessProbe:
+            httpGet: {path: /ping, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/clickhouse}
+            - {name: config, mountPath: /etc/clickhouse-server/config.d/low-memory.xml, subPath: low-memory.xml}
+      volumes:
+        - name: config
+          configMap: {name: clickhouse-config}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 2Gi}
