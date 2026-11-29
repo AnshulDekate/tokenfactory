@@ -18,24 +18,25 @@ llama.cpp, CPU only) or a fake one for load tests. Either is just a `ModelEndpoi
 ## Architecture
 
 ```mermaid
-flowchart LR
-    client([Client<br/>OpenAI SDK / curl])
-    subgraph k8s[Kubernetes]
-        gw[Gateway<br/>NodePort 30080]
-        redis[(Redis<br/>API keys + quotas)]
-        subgraph models[Models]
-            m1[ModelEndpoint<br/>Deployment + Service]
+flowchart TB
+    client(["Client<br/>OpenAI SDK or curl"])
+    subgraph k8s["Kubernetes"]
+        gw["Gateway<br/>NodePort 30080"]
+        redis[("Redis<br/>API keys and quotas")]
+        op["Operator"]
+        subgraph models["Models"]
+            m1["ModelEndpoint<br/>Deployment + Service"]
         end
-        op[Operator] -- creates & watches --> m1
-        gw -. watches ModelEndpoints .-> m1
-        kafka[[Kafka<br/>usage-events]]
-        ch[(ClickHouse<br/>billing)]
+        kafka[["Kafka<br/>usage-events"]]
+        ch[("ClickHouse<br/>billing")]
+        gw -- "auth, reserve, settle" --> redis
+        gw -- "proxy, SSE" --> m1
+        gw -. "watches ModelEndpoints" .-> m1
+        op -- "creates and watches" --> m1
+        gw -- "usage event, async" --> kafka
+        kafka -- "Kafka engine pulls" --> ch
     end
-    client -- Bearer key --> gw
-    gw -- auth, reserve, settle --> redis
-    gw -- proxy / SSE --> m1
-    gw -- usage event, async --> kafka
-    kafka -- Kafka engine pulls --> ch
+    client -- "Bearer key" --> gw
 ```
 
 **One request, step by step**
