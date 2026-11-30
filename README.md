@@ -1,20 +1,20 @@
 # Token Factory
 
-A multi-tenant, OpenAI-compatible LLM inference platform on Kubernetes.
+**A drop-in layer that turns self-hosted GPU infrastructure into a metered, OpenAI-compatible LLM API.**
 
-- **Declare a model, get a running endpoint.** A custom operator turns a short
-  `ModelEndpoint` resource into a Deployment, a Service and a live status.
-- **One API for every model.** A gateway speaks the OpenAI Chat Completions API
-  (normal and streaming), routes by model name, and checks API keys.
-- **Per-tenant token quotas.** A token bucket in Redis, enforced atomically with
-  reserve-then-settle, so concurrent requests can never overspend.
-- **Usage billing that survives outages.** Every request becomes an event on
-  Kafka; ClickHouse turns the events into exact, deduplicated hourly bills.
+GPUs and Kubernetes give you compute. Selling or sharing that compute as an LLM API also takes a way to publish models, give each team or customer a key, stop anyone from hogging capacity, and bill per token. Token Factory deploys onto your cluster and adds that layer:
 
-Gateway overhead under load: **+3–6 ms at p95**. Billing stayed exact through
-30-second Kafka and Redis outages mid-load, and the gateway kept serving through
-the Redis one (it fails open). Runs a real LLM (Qwen2.5-0.5B-Instruct on
-llama.cpp, CPU only) or a fake one for load tests. Either is just a `ModelEndpoint`.
+- **Publish a model with one YAML file.** A custom Kubernetes operator deploys any OpenAI-compatible model server image (such as vLLM or llama.cpp), keeps it healthy and reports its status.
+- **One OpenAI-compatible API for every model.** Customers use the standard OpenAI SDK with their own API key, including streaming.
+- **Token budgets per customer.** The gateway rate-limits by tokens per minute, and requests sent at the same moment can't overspend it.
+- **Exact per-token billing.** Usage flows through Kafka into ClickHouse and becomes per-customer bills, with every token counted once.
+
+**Measured:**
+- **Overhead:** +3–6 ms at p95 for the gateway.
+- **Quotas:** held under 16K requests/s.
+- **Outages:** bills stayed exact through Kafka and Redis outages, and the gateway kept serving while Redis was down.
+
+Built for GPU clusters; tested on a laptop with a real model (Qwen2.5-0.5B on llama.cpp, CPU) and a fake one for load tests. A model asks for GPUs the standard Kubernetes way (`nvidia.com/gpu` in its resources).
 
 ## Architecture
 
