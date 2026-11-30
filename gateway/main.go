@@ -10,6 +10,8 @@
 //	MAX_TOKENS_LIMIT     hard cap on max_tokens (default 4096)
 //	KAFKA_BROKERS        "host:port,..." to send usage events to Kafka (unset: log only)
 //	KAFKA_TOPIC          topic for usage events (default usage-events)
+//	QUOTA_FAIL_MODE      "open" (default): serve without a quota check while Redis
+//	                     is down; "closed": refuse with 503. Billing is exact either way.
 package main
 
 import (
@@ -32,6 +34,7 @@ import (
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/metering"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/proxy"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/quota"
+	"github.com/AnshulDekate/tokenfactory/gateway/internal/redisbreaker"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/router"
 )
 
@@ -52,6 +55,9 @@ func main() {
 		ReadTimeout:  500 * time.Millisecond,
 		WriteTimeout: 500 * time.Millisecond,
 	})
+	// While Redis is unreachable, fail Redis calls instantly instead of each
+	// waiting for a timeout; auth and quotas then fall back at no cost.
+	rdb.AddHook(redisbreaker.New(5 * time.Second))
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		// Keep running: requests get 503 until Redis is back.
 		slog.Warn("Redis not reachable yet", "addr", rdb.Options().Addr, "err", err)
@@ -69,12 +75,23 @@ func main() {
 		sink = append(sink, kafkaSink)
 	}
 
+	var quotaFailOpen bool
+	switch mode := env("QUOTA_FAIL_MODE", "open"); mode {
+	case "open":
+		quotaFailOpen = true
+	case "closed":
+	default:
+		slog.Error("QUOTA_FAIL_MODE must be open or closed", "got", mode)
+		os.Exit(1)
+	}
+
 	h := &proxy.Handler{
 		Auth:             &auth.Authenticator{Redis: rdb},
 		Quota:            &quota.Limiter{Redis: rdb},
 		Router:           routes,
 		Client:           proxy.NewUpstreamClient(),
 		Sink:             sink,
+		QuotaFailOpen:    quotaFailOpen,
 		DefaultMaxTokens: envInt("DEFAULT_MAX_TOKENS", 512),
 		MaxTokensLimit:   envInt("MAX_TOKENS_LIMIT", 4096),
 	}
@@ -103,7 +120,8 @@ func main() {
 		}
 	}()
 
-	slog.Info("Starting gateway", "addr", srv.Addr, "models", len(routes.List()), "kafka", kafkaSink != nil)
+	slog.Info("Starting gateway", "addr", srv.Addr, "models", len(routes.List()), "kafka", kafkaSink != nil,
+		"quotaFailOpen", quotaFailOpen)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("Server failed", "err", err)
 		os.Exit(1)

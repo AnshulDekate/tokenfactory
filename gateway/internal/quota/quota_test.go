@@ -127,6 +127,21 @@ func TestNoOvershootUnderConcurrency(t *testing.T) {
 	}
 }
 
+// A request served without a reservation (quota fail-open) settles with
+// reserved = 0: that charges its real usage, and can never give credit.
+func TestSettleWithoutReservationCharges(t *testing.T) {
+	l, _ := setup(t, 1, 1000)
+	if err := l.Settle("t", 0, 300); err != nil {
+		t.Fatal(err)
+	}
+	if d := reserve(t, l, 701); d.Allowed {
+		t.Fatalf("300 were charged, so only 700 should be left; got %+v", d)
+	}
+	if d := reserve(t, l, 700); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("exactly 700 should fit, got %+v", d)
+	}
+}
+
 func TestFullRefundRestoresBucket(t *testing.T) {
 	// e.g. the model call failed before generating anything: actual = 0.
 	l, _ := setup(t, 1, 1000)

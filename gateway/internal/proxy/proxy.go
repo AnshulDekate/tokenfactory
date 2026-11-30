@@ -21,6 +21,7 @@ import (
 
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/auth"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/quota"
+	"github.com/AnshulDekate/tokenfactory/gateway/internal/redisbreaker"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/router"
 	"github.com/AnshulDekate/tokenfactory/gateway/internal/tokens"
 )
@@ -33,7 +34,8 @@ type Usage struct {
 	RequestID        string
 	Tenant           string
 	Model            string
-	Reserved         int // tokens held in the quota while the request ran
+	Reserved         int  // tokens held in the quota while the request ran
+	QuotaChecked     bool // false: Redis was down and the request ran without a quota check (fail-open)
 	PromptTokens     int
 	CompletionTokens int
 	Complete         bool // false if the client disconnected mid-stream
@@ -63,16 +65,20 @@ type LogSink struct{}
 
 func (LogSink) Record(u Usage) {
 	slog.Info("Completed request", "requestID", u.RequestID, "tenant", u.Tenant, "model", u.Model, "status", u.Status,
-		"reserved", u.Reserved, "promptTokens", u.PromptTokens, "completionTokens", u.CompletionTokens,
+		"reserved", u.Reserved, "quotaChecked", u.QuotaChecked, "promptTokens", u.PromptTokens, "completionTokens", u.CompletionTokens,
 		"complete", u.Complete, "duration", u.Duration.Round(time.Millisecond))
 }
 
 type Handler struct {
-	Auth             *auth.Authenticator
-	Quota            *quota.Limiter
-	Router           router.Router
-	Client           *http.Client
-	Sink             UsageSink
+	Auth   *auth.Authenticator
+	Quota  *quota.Limiter
+	Router router.Router
+	Client *http.Client
+	Sink   UsageSink
+	// QuotaFailOpen: if Redis can't be reached for the quota check, serve the
+	// request anyway (true) or refuse with 503 (false). Billing is exact either
+	// way: it uses the model's own token counts, not Redis.
+	QuotaFailOpen    bool
 	DefaultMaxTokens int // used when the client doesn't send max_tokens
 	MaxTokensLimit   int // hard cap, so one request can't reserve a huge amount
 }
@@ -118,8 +124,12 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", err.Error())
 		return
 	case err != nil:
-		// Can't check keys → refuse rather than let unchecked traffic through.
-		slog.Error("Could not look up API key", "requestID", reqID, "err", err)
+		// Redis is down and this key wasn't confirmed recently (keys that were
+		// are let in from the auth cache): refuse rather than let an unchecked
+		// key through.
+		if !errors.Is(err, redisbreaker.ErrOpen) { // an outage is logged once by the breaker
+			slog.Error("Could not look up API key", "requestID", reqID, "err", err)
+		}
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Authentication is temporarily unavailable")
 		return
 	}
@@ -180,7 +190,18 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 5. Can you afford it? Reserve the worst case: prompt + max_tokens.
 	reserved := countPrompt(req) + maxTokens
 	dec, err := h.Quota.Reserve(r.Context(), tenant, reserved)
+	quotaChecked := err == nil
 	switch {
+	case err != nil && h.QuotaFailOpen:
+		// Fail open: availability over enforcement. Nothing was reserved
+		// (reserved = 0), so settle can never refund free credit. The request
+		// is still billed exactly from the model's usage.
+		// Not logged per request during an outage (the breaker logs it once);
+		// the usage log line shows quotaChecked=false.
+		if !errors.Is(err, redisbreaker.ErrOpen) {
+			slog.Warn("Quota check unavailable; serving without it", "requestID", reqID, "tenant", tenant, "err", err)
+		}
+		reserved = 0
 	case err != nil:
 		slog.Error("Could not check quota", "requestID", reqID, "tenant", tenant, "err", err)
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Quota check is temporarily unavailable")
@@ -201,16 +222,21 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			"Token quota exceeded; retry in %d s", secs))
 		return
 	}
-	w.Header().Set("X-RateLimit-Remaining-Tokens", strconv.Itoa(dec.Remaining))
+	if quotaChecked {
+		w.Header().Set("X-RateLimit-Remaining-Tokens", strconv.Itoa(dec.Remaining))
+	}
 
 	// Prompt tokens only count once the model has actually taken the request
 	// (set below); if it never answers, actual usage is 0 and all is refunded.
-	usage := Usage{RequestID: reqID, Tenant: tenant, Model: route.Name, Reserved: reserved, Start: start,
+	usage := Usage{RequestID: reqID, Tenant: tenant, Model: route.Name, Reserved: reserved, QuotaChecked: quotaChecked, Start: start,
 		InputMicrosPer1K: route.InputMicrosPer1K, OutputMicrosPer1K: route.OutputMicrosPer1K}
 	defer func() {
-		// 7. Settle: give back what was reserved but not used. Always runs,
-		// even if the client disconnected or the model failed.
-		if err := h.Quota.Settle(tenant, reserved, usage.PromptTokens+usage.CompletionTokens); err != nil {
+		// 7. Settle: give back what was reserved but not used. Runs even if
+		// the client disconnected or the model failed. After a fail-open
+		// request reserved is 0, so this charges the real usage, if Redis is
+		// back by now; while it's still down the circuit breaker fails it at once.
+		err := h.Quota.Settle(tenant, reserved, usage.PromptTokens+usage.CompletionTokens)
+		if err != nil && !errors.Is(err, redisbreaker.ErrOpen) { // outage already logged by the breaker
 			slog.Error("Could not settle quota", "requestID", reqID, "tenant", tenant, "err", err)
 		}
 		usage.Duration = time.Since(start)

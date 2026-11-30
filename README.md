@@ -11,8 +11,9 @@ A multi-tenant, OpenAI-compatible LLM inference platform on Kubernetes.
 - **Usage billing that survives outages.** Every request becomes an event on
   Kafka; ClickHouse turns the events into exact, deduplicated hourly bills.
 
-Gateway overhead under load: **+3–6 ms at p95**. Billing stayed exact through a
-30-second Kafka outage mid-load. Runs a real LLM (Qwen2.5-0.5B-Instruct on
+Gateway overhead under load: **+3–6 ms at p95**. Billing stayed exact through
+30-second Kafka and Redis outages mid-load, and the gateway kept serving through
+the Redis one (it fails open). Runs a real LLM (Qwen2.5-0.5B-Instruct on
 llama.cpp, CPU only) or a fake one for load tests. Either is just a `ModelEndpoint`.
 
 ## Architecture
@@ -41,7 +42,7 @@ flowchart TB
 
 **One request, step by step**
 
-1. **Auth.** `Authorization: Bearer <key>` → SHA-256 → `GET apikey:<hash>` in Redis → tenant. Only hashes are stored.
+1. **Auth.** `Authorization: Bearer <key>` → SHA-256 → `GET apikey:<hash>` in Redis → tenant. Only hashes are stored. If Redis is down, keys it confirmed in the last hour are accepted from memory.
 2. **Route.** Look up the model name in an in-memory map kept live by an informer on `ModelEndpoint` objects. Unknown → 404, not ready → 503.
 3. **Reserve.** Prompt tokens + `max_tokens` are taken from the tenant's bucket in one Lua script. Not enough → 429 with `Retry-After`.
 4. **Proxy.** Forward to the model, streaming Server-Sent Events chunk by chunk. The gateway always asks the model for exact usage (`include_usage`) and hides that extra chunk from clients that didn't ask for it.
@@ -57,7 +58,7 @@ flowchart TB
 | [`llm/`](llm/) | Real model image: llama.cpp's OpenAI-compatible server with Qwen2.5-0.5B-Instruct (4-bit GGUF) built in. |
 | [`mocklm/`](mocklm/) | Tiny OpenAI-compatible fake model with fixed, configurable latency, so load tests measure the platform rather than the model. 15 MB image. |
 | [`deploy/`](deploy/) | Manifests and scripts for Redis, Kafka, ClickHouse and the gateway. |
-| [`loadtest/`](loadtest/) | k6 latency and quota tests, and the Kafka-outage billing test. |
+| [`loadtest/`](loadtest/) | k6 latency and quota tests, and the Kafka- and Redis-outage tests. |
 
 ### The operator
 
@@ -96,7 +97,19 @@ Each tenant has a token bucket (`rate_per_min`, `burst`) in Redis. One Lua scrip
 - **Settle** afterwards: refund `reserved − actual`, using the exact usage the model reported. The bucket never goes above `burst`.
 - **Missing `max_tokens`.** The gateway sets a default (512) and enforces a cap (4096), so every request has a known maximum cost.
 - **Estimated vs. exact.** The gateway estimates prompt tokens before the call, by counting words. Settle always uses the model's own count. If a request used more than it reserved (for example because a chat template added tokens), settle takes the difference and the bucket may go below zero. That makes the tenant's next requests wait, so bills are exact and the quota holds over time.
-- **Redis unreachable.** The gateway fails closed with 503 instead of serving unmetered traffic.
+
+### When Redis is down: fail open, bill exactly
+
+Redis does two jobs, auth and quotas. Neither is needed for billing, which comes from the model's own token counts. So when Redis is unreachable, the gateway keeps serving (`QUOTA_FAIL_MODE=open`, the default):
+
+- **Auth falls back to memory, only for keys it has seen.** Every key Redis confirms is remembered as a hash, for an hour. During an outage those keys still work. A key the gateway never saw gets 503: it can't be verified, so it's never let in. While Redis is up it is always asked first, so revoking a key takes effect immediately, and a revoked key is dropped from memory.
+- **Quotas are skipped, not faked.** The request runs without a reservation (`reserved = 0`) and its log line shows `quotaChecked=false`. Settle then *charges* the real usage if Redis is back, and can never refund credit that wasn't reserved.
+- **Billing is untouched.** The usage event goes to Kafka with the model's exact counts, as always.
+- **A circuit breaker keeps it fast.** A go-redis hook opens after one connection error or timeout. For the next 5 s every Redis call fails instantly instead of waiting for a timeout, then a single probe checks whether Redis is back. Answers like "no such key" never trip it.
+  - Without the breaker, an outage costs about 800 ms per request (two timeouts); with it, about 0.25 ms.
+  - The outage is logged once, when it starts and when it ends, not once per request.
+
+`QUOTA_FAIL_MODE=closed` refuses requests with 503 instead, for operators who prefer strict enforcement over availability.
 
 ### Metering: gateway → Kafka → ClickHouse
 
@@ -146,6 +159,17 @@ That includes an API-key lookup, a Redis reserve, a Redis settle and a Kafka eve
 | ClickHouse bill | 1,136 | 4,544 | 36,352 |
 
 Latency was the same before, during and after the outage (average 380, 377 and 376 ms), with 0 events dropped. The gateway buffered about 576 events and delivered them when Kafka returned.
+
+**Serving through a Redis outage.** 8 users ran for 60 s, and Redis was scaled to 0 from 10 s to 40 s. A prober sent a key the gateway had never seen, the whole time.
+
+| | Before | Redis down | After |
+|---|---|---|---|
+| Known key | 184 × 200, avg 377 ms | **563 × 200, avg 388 ms** | 399 × 200, avg 377 ms |
+| Never-seen key | 401 | 503, never let in | 401 once Redis is reachable |
+
+- **Billing:** clients, gateway log and ClickHouse all show **1,146 / 1,146 / 1,146**. 754 of those requests ran without a quota check and were still billed exactly.
+- **Logging:** the circuit breaker logged the outage once when it started and once when it ended.
+- **Recovery:** Redis came back at 40 s, but the breaker's first probe still failed, because the Service took a few seconds to route to the new pod. Known keys kept working from memory meanwhile.
 
 **A real model.** Qwen2.5-0.5B-Instruct (Q4_K_M) on llama.cpp, CPU only, with 4 parallel slots, using about 355 MB of memory. It went from `kubectl apply` to Ready in 14 s. The gateway routed to it without a restart; the operator and gateway needed no changes.
 
@@ -244,6 +268,7 @@ make -C operator test                    # envtest: real API server, no cluster 
 ./loadtest/k6.sh loadtest/latency.js MODEL=qwen TARGET=gateway VUS=4 P95_MS=5000 TTFT_MS=2000
 ./deploy/seed-tenants.sh && ./loadtest/k6.sh loadtest/quota.js        # MODEL=qwen also works
 ./loadtest/kafka-outage.sh               # stops Kafka mid-load, checks the bills
+./loadtest/redis-outage.sh               # stops Redis mid-load: keeps serving, keeps billing
 ```
 
 Gateway unit tests worth a look:
@@ -251,6 +276,12 @@ Gateway unit tests worth a look:
 - **`TestNoOvershootUnderConcurrency`:** 50 concurrent reservations of 100 tokens against a budget of 1,000. Exactly 10 succeed.
 - **`TestRecordNeverBlocksWhenKafkaIsDown`:** 20,050 events with no Kafka. Every call returns immediately, and exactly the 50 over the buffer are dropped.
 - **`TestEventMatchesClickHouseColumns`:** the JSON event is the contract with the ClickHouse schema.
+- **`TestFailOpenServesAndBillsWhileRedisIsDown`** and **`TestRequestsStayFastDuringOutage`:**
+  - With Redis down, known keys get 200 at about 0.25 ms each.
+  - Every request is recorded with exact usage.
+  - The bucket gets no free credit.
+- **`TestRevokedKeyStaysRevokedDuringOutage`:** a key revoked while Redis was up is not let back in from memory during a later outage.
+- **`TestProbeClosesItWhenRedisIsBack`:** the circuit breaker's half-open probe. It caught a real bug: go-redis's connection setup (`HELLO`) ran inside the probe and was blocked by it.
 
 ## Tech stack
 
